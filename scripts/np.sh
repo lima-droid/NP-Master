@@ -9,7 +9,15 @@ OFFLINE_DIR='/root/np'
 TEMP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/np-master.XXXXXX" 2>/dev/null) || TEMP_DIR="/tmp/np-master.$$"
 WORK_DIR='/etc/np-master'
 GOB_DIR="$WORK_DIR/gob"
-trap 'rm -rf "$TEMP_DIR" >/dev/null 2>&1; echo -e "\n"; exit' INT QUIT TERM EXIT
+# 退出清理：先保存真实退出码，避免 trap 里的 exit 把失败码吞成 0
+on_exit() {
+  local rc=$?
+  rm -rf "$TEMP_DIR" >/dev/null 2>&1
+  printf '\n'
+  exit "$rc"
+}
+trap on_exit EXIT
+trap 'printf "\n"; exit 130' INT QUIT TERM
 mkdir -p "$TEMP_DIR"
 E[0]="\n 语言选择:\n 1. 简体中文 \n 2. English"
 C[0]="${E[0]}"
@@ -263,11 +271,15 @@ E[126]="Kernel cache kept at \$OFFLINE_DIR for [np -v] offline upgrades."
 C[126]="内核缓存已保留在 \$OFFLINE_DIR，供 [np -v] 离线升级使用。"
 # 自定义字体彩色，read 函数
 warning() { echo -e "\033[31m\033[01m$*\033[0m"; } # 红色
-error() { echo -e "\033[31m\033[01m$*\033[0m" && exit 1; } # 红色
+error() { printf '\033[31m\033[01m%s\033[0m\n' "$*" >&2; exit 1; } # 红色
 info() { echo -e "\033[32m\033[01m$*\033[0m"; } # 绿色
 hint() { echo -e "\033[33m\033[01m$*\033[0m"; } # 黄色
 success() { echo -e "\033[32m\033[01m$*\033[0m"; } # 绿色
-reading() { read -rp "$(info "$1")" "$2"; }
+# 提示语用 printf 输出，避免命令替换吞掉结尾空格导致提示与输入粘连
+reading() {
+  printf '%s' "$(info "$1")"
+  read -r "$2"
+}
 # 安全展开翻译串中的变量（不使用二次 eval，避免文本中的 ; & | 被当作命令执行）
 expand_text() {
   local s="$1" name val
@@ -275,7 +287,7 @@ expand_text() {
   for name in STABLE_LOCAL_VERSION DEV_LOCAL_VERSION LTS_LOCAL_VERSION \
               SERVER_IPV4_DEFAULT SERVER_IPV6_DEFAULT INSTANCE_ID ARCH \
               OFFLINE_DIR WORK_DIR SCRIPT_VERSION LTS_MENU_VER STB_MENU_VER DEV_MENU_VER; do
-    val="${!name}"
+    val="${!name-}"
     s="${s//\$\{$name\}/$val}"
     s="${s//\$$name/$val}"
   done
@@ -284,9 +296,13 @@ expand_text() {
 }
 text() {
   L=${L:-C}
-  local ref="${L}[$*]" raw
-  raw=$(eval "printf '%s' \"\${$ref}\"")
-  expand_text "$raw"
+  # 间接展开取数组元素，替代原来的两次 eval
+  local ref="${L}[$*]"
+  expand_text "${!ref}"
+}
+# 校验下载结果确实是 ELF 可执行文件，拦住 404 页面 / HTML 错误页
+is_elf() {
+  [ -s "$1" ] && [ "$(head -c 4 "$1" 2>/dev/null | od -An -tx1 | tr -d ' \n')" = "7f454c46" ]
 }
 # 从 GitHub raw 直接下载文件（下载到 OFFLINE_DIR，升级时复用）
 download_files_from_github() {
@@ -299,11 +315,11 @@ download_files_from_github() {
     local TMP_DEST="$OFFLINE_DIR/.${BIN}.download.$$"
     rm -f "$TMP_DEST"
     if [ "$DOWNLOAD_TOOL" = "curl" ]; then
-      curl -fsSL --retry 3 --connect-timeout 20 -o "$TMP_DEST" "$BASE_URL/$BIN"
+      curl -fsSL --retry 3 --connect-timeout 20 --max-time 600 -o "$TMP_DEST" "$BASE_URL/$BIN"
     else
       wget -q --tries=3 --timeout=20 -O "$TMP_DEST" "$BASE_URL/$BIN"
     fi
-    if [ -s "$TMP_DEST" ] && [ "$(wc -c < "$TMP_DEST")" -gt 500000 ]; then
+    if is_elf "$TMP_DEST" && [ "$(wc -c < "$TMP_DEST")" -gt 500000 ]; then
       chmod +x "$TMP_DEST" 2>/dev/null
       mv -f "$TMP_DEST" "$DEST"
     else
@@ -393,7 +409,7 @@ set_install_menu_text() {
 # 显示帮助信息
 help() {
   echo "------------------------"
-  hint " ${E[22]} "
+  hint " $(text 22) "
 }
 # 必须以root运行脚本
 check_root() {
@@ -640,47 +656,33 @@ validate_ip_address() {
 }
 # 检查端口是否可用，返回0表示可用，返回1表示被占用，返回2表示端口不在有效范围内
 check_port() {
-  local PORT=$1
-  local NO_CHECK_USED=$2
+  local PORT="$1"
+  local NO_CHECK_USED="${2:-}"
   # 检查端口是否为数字且在有效范围内
   if ! [[ "$PORT" =~ ^[0-9]+$ ]] || [ "$PORT" -lt 1024 ] || [ "$PORT" -gt 65535 ]; then
-    return 2 # 返回2表示端口不在有效范围内
+    return 2
   fi
-  if ! grep -q 'no_check_used' <<< "$NO_CHECK_USED"; then
-    # 检查端口是否被占用
-    # 方法1: 使用 nc 命令
-    if [ $(type -p nc) ]; then
-      nc -z 127.0.0.1 "$PORT" >/dev/null 2>&1
-      if [ $? -eq 0 ]; then
-        return 1 # 返回1表示端口被占用
-      fi
-    # 方法2: 使用 lsof 命令
-    elif [ $(type -p lsof) ]; then
-      lsof -i:"$PORT" >/dev/null 2>&1
-      if [ $? -eq 0 ]; then
-        return 1 # 返回1表示端口被占用
-      fi
-    # 方法3: 使用 netstat 命令
-    elif [ $(type -p netstat) ]; then
-      netstat -nltup 2>/dev/null | grep -q ":$PORT "
-      if [ $? -eq 0 ]; then
-        return 1 # 返回1表示端口被占用
-      fi
-    # 方法4: 使用 ss 命令
-    elif [ $(type -p ss) ]; then
-      ss -nltup 2>/dev/null | grep -q ":$PORT "
-      if [ $? -eq 0 ]; then
-        return 1 # 返回1表示端口被占用
-      fi
-    # 方法5: 尝试使用/dev/tcp检查
-    else
-      (echo >/dev/tcp/127.0.0.1/"$PORT") >/dev/null 2>&1
-      if [ $? -eq 0 ]; then
-        return 1 # 返回1表示端口被占用
-      fi
-    fi
-    return 0 # 返回0表示端口可用
+  # 显式跳过占用检查（原实现此分支无返回值，落到隐式 0）
+  grep -q 'no_check_used' <<< "$NO_CHECK_USED" && return 0
+  # 优先读内核 socket 表，不依赖对端是否响应
+  if command -v ss >/dev/null 2>&1; then
+    [ -n "$(ss -Hltn "sport = :${PORT}" 2>/dev/null)" ] && return 1
+    [ -n "$(ss -Hlun "sport = :${PORT}" 2>/dev/null)" ] && return 1
+    return 0
   fi
+  if command -v netstat >/dev/null 2>&1; then
+    netstat -nltu 2>/dev/null | awk 'NR>2 { print $4 }' | grep -qE "[:.]${PORT}$" && return 1
+    return 0
+  fi
+  if command -v lsof >/dev/null 2>&1; then
+    lsof -nP -i:"${PORT}" >/dev/null 2>&1 && return 1
+    return 0
+  fi
+  # 兜底：尝试连接本机端口
+  if (exec 3<>"/dev/tcp/127.0.0.1/${PORT}") >/dev/null 2>&1; then
+    return 1
+  fi
+  return 0
 }
 # 选择语言，先判断 ${WORK_DIR}/language 里的语言选择，没有的话再让用户选择，默认英语。处理中文显示的问题
 select_language() {
@@ -690,8 +692,7 @@ select_language() {
   if [ -n "$ARGS_LANGUAGE" ]; then
     case "$ARGS_LANGUAGE" in
       1|zh|CN|cn|chinese|C|c)
-        L=C && hint " $(text 0) \n" && reading " $(text 4) " LANGUAGE_CHOICE
-    [ "$LANGUAGE_CHOICE" = 2 ] && L=E
+        L=C
         ;;
       2|en|EN|english|E|e)
         L=E
@@ -701,7 +702,7 @@ select_language() {
         ;;
     esac
   # 其次读取保存的配置信息
-  elif [ -s ${WORK_DIR}/data ]; then
+  elif [ -s "${WORK_DIR}/data" ]; then
     source ${WORK_DIR}/data
     L=$LANGUAGE
   # 最后使用交互方式选择
@@ -1167,8 +1168,13 @@ switch_np-master_version() {
 parse_args() {
   # 初始化变量
   unset ARGS_SERVER_IP ARGS_PORT ARGS_PREFIX ARGS_TLS_MODE ARGS_LANGUAGE ARGS_CERT_FILE ARGS_KEY_FILE
+  ARG_CMD=""
   while [[ $# -gt 0 ]]; do
     case "$1" in
+      -i|-u|-v|-t|-o|-s|-p|-h|-k|-c)
+        [ -n "$ARG_CMD" ] || ARG_CMD="$1"
+        shift
+        ;;
       --server_ip)
         ARGS_SERVER_IP="$2"
         shift 2
@@ -1290,8 +1296,8 @@ install() {
     reading "\n $(text 4) " VERSION_TYPE_CHOICE
     VERSION_TYPE_CHOICE=${VERSION_TYPE_CHOICE:-2}
   fi
-  # 如果获取到 IPv4 和 IPv6，则提示用户选择
-  if grep -q '.' <<< "$SERVER_IPV4_DEFAULT" && grep -q '.' <<< "$SERVER_IPV6_DEFAULT"; then
+  # 如果获取到 IPv4 和 IPv6，则提示用户选择（--server_ip 已指定时跳过交互）
+  if [ -z "$ARGS_SERVER_IP" ] && grep -q '.' <<< "$SERVER_IPV4_DEFAULT" && grep -q '.' <<< "$SERVER_IPV6_DEFAULT"; then
     echo ""
     info " $(text 78) "
     echo ""
@@ -1300,7 +1306,7 @@ install() {
     hint " 3. 不对公网监听，只监听本地"
     reading "\n $(text 79) " SERVER_INPUT
     handle_ip_input "$SERVER_INPUT"
-  else
+  elif [ -z "$ARGS_SERVER_IP" ]; then
     echo ""
     info " $(text 12) "
     echo ""
@@ -1309,7 +1315,10 @@ install() {
     reading "\n $(text 79) " SERVER_INPUT
     handle_ip_input "$SERVER_INPUT"
   fi
-  while ! validate_ip_address "$SERVER_INPUT"; do
+  if [ -n "$ARGS_SERVER_IP" ] && ! validate_ip_address "$SERVER_INPUT"; then
+    error " $(text 74) "
+  fi
+  while [ -z "$ARGS_SERVER_IP" ] && ! validate_ip_address "$SERVER_INPUT"; do
     if grep -q '.' <<< "$SERVER_IPV4_DEFAULT" && grep -q '.' <<< "$SERVER_IPV6_DEFAULT"; then
       echo ""
       info " $(text 78) "
@@ -1566,6 +1575,12 @@ install() {
     info " $(text 126) "
   else
     warning " $(text 53) "
+    # 打印失败现场并返回非零，避免「装了个坏的却报成功」
+    case "$SERVICE_MANAGE" in
+      systemctl) journalctl -u np-master -n 20 --no-pager 2>/dev/null ;;
+      rc-service|init.d) tail -n 20 /var/log/np-master.log 2>/dev/null ;;
+    esac
+    error " $(text 53) "
   fi
   help
 }
@@ -1586,263 +1601,19 @@ check_and_create_backup_file() {
 # 创建本地管理脚本
 create_local_management_script() {
   # 创建完全自包含的本地管理脚本
-  cat > $WORK_DIR/np.sh << 'EOF'
-#!/usr/bin/env bash
-# NP 本地管理脚本
-# 完全GitHub版本 - 所有功能内置
-WORK_DIR="/etc/np-master"
-OFFLINE_DIR="/root/np"
-# 语言文本定义
-E[0]="\n 语言选择:\n 1. English (Default)\n 2. 简体中文"
-C[0]="${E[0]}"
-E[1]="1. Supports three versions: classic, stable, and development; 2. Supports switching between the three versions (np -t); 3. Offline installation mode"
-C[1]="1. 支持经典版、稳定版和最新版三个版本; 2. 支持三个版本间切换 (np -t); 3. GitHub模式"
-E[2]="The script must be run as root, you can enter sudo -i and then download and run again. Feedback: [https://github.com/lima-droid/NP-Master/issues]"
-C[2]="必须以 root 方式运行脚本，可以输入 sudo -i 后重新下载运行，问题反馈:[https://github.com/lima-droid/NP-Master/issues]"
-E[3]="Unsupported architecture: \$(uname -m)"
-C[3]="不支持的架构: \$(uname -m)"
-E[4]="Please choose: "
-C[4]="请选择: "
-E[5]="The script supports Linux systems only. Feedback: [https://github.com/lima-droid/NP-Master/issues]"
-C[5]="本脚本只支持 Linux 系统，问题反馈:[https://github.com/lima-droid/NP-Master/issues]"
-E[6]="np-master help menu"
-C[6]="帮助菜单"
-E[7]="Install dependence-list:"
-C[7]="安装依赖列表:"
-E[8]="Failed to install download tool (curl). Please install wget or curl manually."
-C[8]="无法安装下载工具（curl）。请手动安装 wget 或 curl。"
-E[9]="Failed to copy required files from offline directory."
-C[9]="从GitHub目录复制必需文件失败。"
-E[10]="np-master installed successfully!"
-C[10]="np-master 安装成功！"
-E[11]="np-master has been uninstalled"
-C[11]="np-master 已卸载"
-E[12]="The external network of the current machine is single-stack:\n 1. \${SERVER_IPV4_DEFAULT}\${SERVER_IPV6_DEFAULT}(default)\n 2. Do not listen on the public network, only listen locally"
-C[12]="检测到本机的外网是单栈:\n 1. \${SERVER_IPV4_DEFAULT}\${SERVER_IPV6_DEFAULT}，监听全栈 (默认)\n 2. 不对公网监听，只监听本地"
-E[13]="Please enter the port (1024-65535, NAT machine must use an open port, press Enter for random port):"
-C[13]="请输入端口 (1024-65535，NAT 机器必须使用开放的端口，回车使用随机端口):"
-E[14]="Please enter API prefix (lowercase letters, numbers and / only, press Enter for default \"api\"):"
-C[14]="请输入 API 前缀 (仅限小写字母、数字和斜杠/，回车使用默认 \"api\"):"
-E[15]="Please select TLS mode (press Enter for none TLS encryption):"
-C[15]="请选择 TLS 模式 (回车不使用 TLS 加密):"
-E[16]="0. None TLS encryption (plain TCP) - Fastest performance, no overhead (default)\n 1. Self-signed certificate (auto-generated) - Fine security with simple setups\n 2. Custom certificate (requires pre-prepared crt and key files) - Highest security with certificate validation"
-C[16]="0. 不使用 TLS 加密（明文 TCP） - 最快性能，无开销（默认）\n 1. 自签名证书（自动生成） - 设置简单的良好安全性\n 2. 自定义证书（须预备 crt 和 key 文件） - 具有证书验证的最高安全性"
-E[17]="Please enter the correct option"
-C[17]="请输入正确的选项"
-E[18]="np-master is already installed, please uninstall it before reinstalling"
-C[18]="np-master 已安装，请先卸载后再重新安装"
-E[19]="np-master files copied successfully from offline directory."
-C[19]="已从GitHub目录复制 np-master 文件"
-E[20]="Cannot check version in offline mode"
-C[20]="GitHub改版无法检查版本"
-E[21]="Running in container environment, skipping service creation and starting process directly"
-C[21]="在容器环境中运行，跳过服务创建，直接启动进程"
-E[22]="np-master Script Usage / np-master 脚本使用方法:\n np - Show menu / 显示菜单\n np -i - Install np-master / 安装 np-master\n np -u - Uninstall np-master / 卸载 np-master\n np -v - Upgrade np-master / 升级 np-master\n np -t - Switch np-master version between classic, stable and development / 在经典版、稳定版和最新版之间切换 np-master\n np -o - Toggle service status (start/stop) / 切换服务状态 (开启/停止)\n np -k - Change np-master API key / 更换 np-master API key\n np -c - Change intranet penetration server / 更换内网穿透\n np -s - Show np-master API info / 显示 np-master API 信息\n np -h - Show help information / 显示帮助信息\n np -p - Show port forwarding rules / 显示端口转发规则"
-C[22]="${E[22]}"
-E[23]="Please enter the path to your TLS certificate file:"
-C[23]="请输入您的 TLS 证书文件路径:"
-E[24]="Please enter the path to your TLS private key file:"
-C[24]="请输入您的 TLS 私钥文件路径:"
-E[25]="Certificate file does not exist:"
-C[25]="证书文件不存在:"
-E[26]="Private key file does not exist:"
-C[26]="私钥文件不存在:"
-E[27]="Using custom TLS certificate"
-C[27]="使用自定义 TLS 证书"
-E[28]="Install"
-C[28]="安装"
-E[29]="Uninstall"
-C[29]="卸载"
-E[30]="Upgrade core"
-C[30]="升级内核"
-E[31]="Exit"
-C[31]="退出"
-E[32]="not installed"
-C[32]="未安装"
-E[33]="stopped"
-C[33]="已停止"
-E[34]="running"
-C[34]="运行中"
-E[35]="np-master Installation Information:"
-C[35]="np-master 安装信息:"
-E[36]="Port is already in use, please try another one."
-C[36]="端口已被占用，请尝试其他端口。"
-E[37]="Using random port:"
-C[37]="使用随机端口:"
-E[38]="Please select: "
-C[38]="请选择: "
-E[39]="API URL:"
-C[39]="API URL:"
-E[40]="API KEY:"
-C[40]="API KEY:"
-E[41]="Invalid port number, please enter a number between 1024 and 65535."
-C[41]="无效的端口号，请输入1024到65535之间的数字。"
-E[42]="np-master service has been stopped"
-C[42]="np-master 服务已关闭"
-E[43]="np-master service has been started"
-C[43]="np-master 服务已开启"
-E[44]="Unable to get local version"
-C[44]="无法获取本地版本"
-E[45]="np-master Local Core: LTS \$LTS_LOCAL_VERSION Stable \$STABLE_LOCAL_VERSION Dev \$DEV_LOCAL_VERSION"
-C[45]="np-master 本地核心: 经典版 \$LTS_LOCAL_VERSION 稳定版 \$STABLE_LOCAL_VERSION 最新版 \$DEV_LOCAL_VERSION"
-E[46]="Offline mode: using locally cached kernels (network unavailable)"
-C[46]="离线模式：使用本地缓存的内核（网络不可用）"
-E[47]="Current version is already the latest, no need to upgrade"
-C[47]="当前已是最新版本，不需要升级"
-E[48]="Uninstall np-master? (y/N)"
-C[48]="是否卸载 np-master？(y/N)"
-E[49]="Uninstall cancelled"
-C[49]="取消卸载"
-E[50]="Stopping np-master service..."
-C[50]="停止 np-master 服务..."
-E[51]="Starting np-master service..."
-C[51]="启动 np-master 服务..."
-E[52]="np-master upgrade successful!"
-C[52]="np-master 升级成功！"
-E[53]="Failed to start np-master service, please check logs"
-C[53]="np-master 服务启动失败，请检查日志"
-E[54]="Rolled back to previous version"
-C[54]="已回滚到之前的版本"
-E[55]="Rollback failed, please check manually"
-C[55]="回滚失败，请手动检查"
-E[56]="Stop API"
-C[56]="关闭 API"
-E[57]="Create shortcuts successfully: script can be run with [ np ] command, and [ np-master ] binary is directly executable."
-C[57]="创建快捷方式成功: 脚本可通过 [ np ] 命令运行，[ np-master ] 应用可直接执行!"
-E[58]="Start API"
-C[58]="开启 API"
-E[59]="np-master is not installed. Configuration file not found"
-C[59]="np-master 未安装，配置文件不存在"
-E[60]="np-master API:"
-C[60]="np-master API:"
-E[61]="PREFIX can only contain lowercase letters, numbers and slashes (/), please re-enter"
-C[61]="PREFIX 只能包含小写字母、数字和斜杠(/)，请重新输入"
-E[62]="Change KEY"
-C[62]="更换 KEY"
-E[63]="API KEY changed successfully!"
-C[63]="API KEY 更换成功"
-E[64]="Failed to change API KEY"
-C[64]="API KEY 更换失败"
-E[65]="Changing np-master API KEY..."
-C[65]="正在更换 np-master API KEY..."
-E[66]="Current running version: Development GitHub"
-C[66]="当前运行版本为: 最新版"
-E[67]="Current running version: Stable GitHub"
-C[67]="当前运行版本为: 稳定版"
-E[68]="Please enter the IP of the public machine (leave blank to not penetrate):"
-C[68]="如要把内网的 API 穿透到公网的 np-master 服务端，请输入公网机器的 IP (留空则不穿透):"
-E[69]="Please enter the port of the public machine:"
-C[69]="请输入穿透到公网的 np-master 服务端的端口:"
-E[70]="Change intranet penetration server"
-C[70]="更换内网穿透"
-E[71]="Please enter the password (default is no password):"
-C[71]="输入密码（默认无密码）:"
-E[72]="The service of intranet penetration to remote has been created successfully"
-C[72]="内网穿透到远程的服务已创建成功"
-E[73]="API intranet penetration server creation failed!"
-C[73]="API 内网穿透到远程的服务创建失败!"
-E[74]="Not a valid IPv4,IPv6 address or domain name"
-C[74]="不是有效的IPv4,IPv6地址或域名"
-E[75]="Please enter the IP of the intranet penetration server:"
-C[75]="输入新的内网穿透服务端 IP 或域名:"
-E[76]="Successfully modified the intranet penetration instance"
-C[76]="成功修改内网穿透实例"
-E[77]="Failed to modify the intranet penetration instance"
-C[77]="修改内网穿透实例失败"
-E[78]="The external network of the current machine is dual-stack:\n 1. \${SERVER_IPV4_DEFAULT}，listen all stacks (default)\n 2. \${SERVER_IPV6_DEFAULT}，listen all stacks\n 3. Do not listen on the public network, only listen locally"
-C[78]="检测到本机的外网是双栈:\n 1. \${SERVER_IPV4_DEFAULT}，监听全栈 (默认)\n 2. \${SERVER_IPV6_DEFAULT}，监听全栈\n 3. 不对公网监听，只监听本地"
-E[79]="Please select or enter the domain or IP directly:"
-C[79]="请选择或者直接输入域名或 IP:"
-E[80]="Script statistics disabled in offline mode"
-C[80]="GitHub改版禁用脚本统计"
-E[81]="Please enter the port on the server that the local machine will connect to for the tunnel (1024–65535):"
-C[81]="请输入用于内网穿透中，本机连接到服务端的隧道端口（即服务端监听的端口）（1024–65535）:"
-E[82]="Running the service of intranet penetration on the server side:"
-C[82]="内网穿透的服务端运行:"
-E[83]="Failed to retrieve intranet penetration instance. Instance ID: \${INSTANCE\_ID}"
-C[83]="获取内网穿透实例失败，实例ID: \${INSTANCE_ID}"
-E[84]="Select np-master kernel (can switch later with [np -t]): 1. Classic (long-term support) 2. Stable (default, for production) 3. Development (latest features, may be unstable)"
-C[84]="选择 np-master 内核（安装后可用 [np -t] 切换）：1. 经典（v1.10.3） 2. 稳定（v1.16.0） 3. 最新（v1.17.0）"
-E[85]="Getting machine IP address..."
-C[85]="获取机器 IP 地址中..."
-E[86]="Switching np-master version..."
-C[86]="正在切换 np-master 版本..."
-E[87]="Switched successfully"
-C[87]="已成功切换"
-E[88]="Please select the version to switch to (default is 3):"
-C[88]="请选择要切换到的版本 (默认为 3):"
-E[89]="np-master version switch failed"
-C[89]="np-master 版本切换失败"
-E[90]="URI:"
-C[90]="URI:"
-E[91]="No upgrade available for classic, stable or development versions"
-C[91]="经典版、稳定版和最新版均无可用更新"
-E[92]="Stable version can be upgraded from \$STABLE_LOCAL_VERSION to new version"
-C[92]="稳定版可以从 \$STABLE_LOCAL_VERSION 升级到新版本"
-E[93]="Development version can be upgraded from \$DEV_LOCAL_VERSION to new version"
-C[93]="最新版可以从 \$DEV_LOCAL_VERSION 升级到新版本"
-E[94]="Checking for available updates..."
-C[94]="检查可用更新..."
-E[95]="Switch core version"
-C[95]="切换内核"
-E[96]="Waiting 5 seconds before starting the service..."
-C[96]="正在等待5秒后启动服务..."
-E[97]="Current running version:"
-C[97]="当前运行版本:"
-E[98]="Current running version: Classic GitHub"
-C[98]="当前运行版本为: 经典版"
-E[99]="Classic version can be upgraded from \$LTS_LOCAL_VERSION to new version"
-C[99]="经典版可以从 \$LTS_LOCAL_VERSION 升级到新版本"
-E[100]="Switch to stable version (np-stb)"
-C[100]="切换到稳定版 (np-stb)"
-E[101]="Switch to development version (np-dev)"
-C[101]="切换到最新版 (np-dev)"
-E[102]="Switch to classic version (np-lts)"
-C[102]="切换到经典版 (np-lts)"
-E[103]="Cancel switching"
-C[103]="取消切换"
-E[104]="Please select the version to switch to (default is 3):"
-C[104]="请选择要切换到的版本 (默认为 3):"
-E[105]="Offline installation - copying files from local directory: $OFFLINE_DIR"
-C[105]="GitHub - 从本地目录复制文件: /root/np"
-E[106]="Required file missing: "
-C[106]="缺少必需文件: "
-E[107]="File directory not found: $OFFLINE_DIR"
-C[107]="文件目录未找到: /root/np"
-E[108]="Checking offline package directory..."
-C[108]="检查GitHub包目录..."
-E[109]="Offline package directory exists"
-C[109]="GitHub包目录存在"
-E[110]="Available upgrade files: "
-C[110]="可用升级文件: "
-E[111]="No upgrade files found"
-C[111]="未找到升级文件"
-E[112]="Upgraded "
-C[112]="已升级 "
-E[113]="Local management script created successfully"
-C[113]="本地管理脚本创建成功"
-E[114]="Downloading files from GitHub..."
-C[114]="正在从 GitHub 下载文件..."
-E[115]="Backup source download completed"
-C[115]="文件下载完成"
-E[116]="Backup source download failed"
-C[116]="文件下载失败，请检查网络"
-E[117]="Deleting temporary files..."
-C[117]="删除临时文件..."
-E[118]="Checking backup file..."
-C[118]="检查备份文件..."
-E[119]="Backup file nodepass.gob.backup created successfully"
-C[119]="备份文件 nodepass.gob.backup 创建成功"
-E[120]="Failed to create backup file"
-C[120]="创建备份文件失败"
-E[123]="Upgrade np-master? (y/N)"
-C[123]="是否升级 np-master？(y/N)"
-E[124]="Upgrade cancelled"
-C[124]="取消升级"
-E[125]="No compatible kernel binary for architecture \$ARCH. Only x86_64 builds are currently published; please use an x86_64 machine or build from source."
-C[125]="当前架构 \$ARCH 没有可用的内核二进制，官方目前仅发布 x86_64 版本。请使用 x86_64 机器或自行编译。"
-E[126]="Kernel cache kept at \$OFFLINE_DIR for [np -v] offline upgrades."
-C[126]="内核缓存已保留在 \$OFFLINE_DIR，供 [np -v] 离线升级使用。"
+# i18n 只保留一份定义：直接导出安装脚本已加载的 E/C 数组，仅覆盖确有差异的条目
+  {
+    printf '%s\n' '#!/usr/bin/env bash' '# NP 本地管理脚本' '# 完全GitHub版本 - 所有功能内置' 'WORK_DIR="/etc/np-master"' 'OFFLINE_DIR="/root/np"'
+    local i
+    for i in "${!E[@]}"; do printf 'E[%s]="%s"\n' "$i" "$(printf '%s' "${E[$i]}" | sed 's/[\\"`$]/\\&/g')"; done
+    for i in "${!C[@]}"; do printf 'C[%s]="%s"\n' "$i" "$(printf '%s' "${C[$i]}" | sed 's/[\\"`$]/\\&/g')"; done
+    # 管理脚本与安装脚本确有差异的文案（仅这几条，不再整段复制）
+    printf '%s\n' 'E[0]="\n 语言选择:\n 1. English (Default)\n 2. 简体中文"' 'C[0]="${E[0]}"'
+    printf '%s\n' 'E[1]="1. Supports three versions: classic, stable, and development; 2. Supports switching between the three versions (np -t); 3. Offline installation mode"'
+    printf '%s\n' 'C[1]="1. 支持经典版、稳定版和最新版三个版本; 2. 支持三个版本间切换 (np -t); 3. GitHub模式"'
+    printf '%s\n' 'E[84]="Select np-master kernel (can switch later with [np -t]): 1. Classic (long-term support) 2. Stable (default, for production) 3. Development (latest features, may be unstable)"'
+  } > "$WORK_DIR/np.sh"
+  cat >> "$WORK_DIR/np.sh" << 'EOF'
 # 颜色输出函数
 warning() { echo -e "\033[31m\033[01m$*\033[0m"; }
 error() { echo -e "\033[31m\033[01m$*\033[0m" && exit 1; }
@@ -1867,7 +1638,7 @@ expand_text() {
   for name in STABLE_LOCAL_VERSION DEV_LOCAL_VERSION LTS_LOCAL_VERSION \
               SERVER_IPV4_DEFAULT SERVER_IPV6_DEFAULT INSTANCE_ID ARCH \
               OFFLINE_DIR WORK_DIR SCRIPT_VERSION LTS_MENU_VER STB_MENU_VER DEV_MENU_VER; do
-    val="${!name}"
+    val="${!name-}"
     s="${s//\$\{$name\}/$val}"
     s="${s//\$$name/$val}"
   done
@@ -1876,15 +1647,9 @@ expand_text() {
 }
 text() {
   L=${L:-C}
-  if [ "$L" = "E" ]; then
-    local raw
-    raw=$(eval "printf '%s' \"\${E[$*]}\"")
-    expand_text "$raw"
-  else
-    local raw
-    raw=$(eval "printf '%s' \"\${C[$*]}\"")
-    expand_text "$raw"
-  fi
+  # 间接展开取数组元素，替代原来的两次 eval
+  local ref="${L}[$*]"
+  expand_text "${!ref}"
 }
 # 判断是否运行在容器中（容器内没有 systemd/OpenRC 时需直接管理进程）
 in_container() {
@@ -2100,6 +1865,10 @@ switch_version() {
     return 1
   fi
 }
+# 校验下载结果确实是 ELF 可执行文件，拦住 404 页面 / HTML 错误页
+is_elf() {
+  [ -s "$1" ] && [ "$(head -c 4 "$1" 2>/dev/null | od -An -tx1 | tr -d ' \n')" = "7f454c46" ]
+}
 # 下载最新内核到离线目录
 download_latest_core() {
   local BASE_URL="https://raw.githubusercontent.com/lima-droid/NP-Master/main/releases"
@@ -2111,11 +1880,11 @@ download_latest_core() {
     local TMP_DEST="$OFFLINE_DIR/.${BIN}.download.$$"
     rm -f "$TMP_DEST"
     if command -v curl >/dev/null 2>&1; then
-      curl -fsSL --retry 3 --connect-timeout 20 -o "$TMP_DEST" "$BASE_URL/$BIN"
+      curl -fsSL --retry 3 --connect-timeout 20 --max-time 600 -o "$TMP_DEST" "$BASE_URL/$BIN"
     else
       wget -q --tries=3 --timeout=20 -O "$TMP_DEST" "$BASE_URL/$BIN"
     fi
-    if [ -s "$TMP_DEST" ] && [ "$(wc -c < "$TMP_DEST")" -gt 500000 ]; then
+    if is_elf "$TMP_DEST" && [ "$(wc -c < "$TMP_DEST")" -gt 500000 ]; then
       chmod +x "$TMP_DEST" 2>/dev/null
       mv -f "$TMP_DEST" "$DEST"
     else
@@ -2532,7 +2301,7 @@ parse_command() {
   case "$1" in
     -i|--install)
       warning " $(text 8) "
-      warning "请运行: bash <(wget -qO1 https://raw.githubusercontent.com/lima-droid/np-master/main/scripts/np.sh) -i"
+      warning "请运行: bash <(curl -fsSL https://raw.githubusercontent.com/lima-droid/NP-Master/main/scripts/np.sh) -i"
       ;;
     -u|--uninstall)
       uninstall_node
@@ -2584,7 +2353,7 @@ parse_command() {
         case $choice in
           1)
             warning " $(text 8) "
-            warning "运行: bash <(wget -qO1 https://raw.githubusercontent.com/lima-droid/np-master/main/scripts/np.sh) -i"
+            warning "运行: bash <(curl -fsSL https://raw.githubusercontent.com/lima-droid/NP-Master/main/scripts/np.sh) -i"
             ;;
           0) exit 0 ;;
           *) warning " $(text 17) " ;;
@@ -2766,6 +2535,7 @@ uninstall() {
     systemctl stop np-master
     systemctl disable np-master
     rm -f /etc/systemd/system/np-master.service
+    rm -rf /etc/systemd/system/np-master.service.d
     systemctl daemon-reload
   elif [ "$SERVICE_MANAGE" = "rc-service" ]; then
     rc-service np-master stop
@@ -2776,7 +2546,10 @@ uninstall() {
     /etc/init.d/np-master disable
     rm -f /etc/init.d/np-master
   fi
-  rm -rf "$WORK_DIR" /usr/bin/{np,np-master}
+  rm -rf "$WORK_DIR" /usr/bin/{np,np-master} /usr/local/bin/{np,np-master}
+  # 内核缓存目录卸载后无用途，一并清理，避免残留上百 MB
+  rm -rf "$OFFLINE_DIR"
+  command -v systemctl >/dev/null 2>&1 && systemctl reset-failed np-master >/dev/null 2>&1
   info " $(text 11) "
 }
 # 更换 NP API 内网穿透的服务器
@@ -2834,12 +2607,13 @@ change_intranet_penetration_server() {
 }
 # 更换 NP API key
 change_api_key() {
-  local INSTALL_STATUS=$1
+  local INSTALL_STATUS="$1"
+  local NEED_STOP="" NEW_KEY="" RESPONSE="" GOB_KEY=""
   info " $(text 65) "
   # 如果服务已安装但未运行，先启动服务
   if [ "$INSTALL_STATUS" = 1 ]; then
     start_np-master
-    local NEED_STOP=1
+    NEED_STOP=1
     sleep 2
   fi
   # 获取当前 API URL 和 KEY
@@ -2847,38 +2621,46 @@ change_api_key() {
   [ -z "$KEY" ] && get_api_key
   # 检查是否获取到了必要信息
   [[ -z "$PORT" || -z "$PREFIX" || -z "$KEY" ]] && error " $(text 64) "
+  # NP 用固定实例 ID "********" 保存 API Key，PATCH action=restart 即重置，响应 url 字段为新 KEY
+  local API_ENDPOINT="${HTTP_S}://127.0.0.1:${PORT}/${PREFIX}/v1/instances/********"
   if [ "$DOWNLOAD_TOOL" = "curl" ]; then
-    local RESPONSE=$(curl -ks -X 'PATCH' \
-      "${HTTP_S}://127.0.0.1:${PORT}/${PREFIX}/v1/instances/********" \
-      -H "accept: application/json" \
+    RESPONSE=$(curl -ksS -X 'PATCH' "$API_ENDPOINT" \
+      -H 'accept: application/json' \
       -H "X-API-Key: ${KEY}" \
-      -H "Content-Type: application/json" \
-      -d '{"action": "restart"}' 2>/dev/null)
+      -H 'Content-Type: application/json' \
+      -d '{"action":"restart"}' 2>/dev/null)
   else
-    local RESPONSE=$(wget --no-check-certificate -qO- --method=PATCH \
-      "${HTTP_S}://127.0.0.1:${PORT}/${PREFIX}/v1/instances/********" \
+    RESPONSE=$(wget --no-check-certificate -qO- --method=PATCH "$API_ENDPOINT" \
       --header='accept: application/json' \
       --header="X-API-Key: ${KEY}" \
       --header='Content-Type: application/json' \
       --body-data='{"action":"restart"}' 2>/dev/null)
   fi
-  # 从响应中提取新的 KEY
-  local NEW_KEY=$(echo "$RESPONSE" | sed 's/.*url":"\([^"]\+\)".*/\1/')
-  if [ "${#NEW_KEY}" = 32 ]; then
+  # 只接受 32 位十六进制，避免把 url 里的整串地址误当成 KEY
+  NEW_KEY=$(printf '%s' "$RESPONSE" | tr -d '\r\n' | grep -oE '"url"[[:space:]]*:[[:space:]]*"[0-9a-fA-F]{32}"' | tail -n1 | grep -oE '[0-9a-fA-F]{32}')
+  # 以落盘的 nodepass.gob 复核，响应解析失败或格式变化时仍能取到真实新 KEY
+  if [ -s "$WORK_DIR/gob/nodepass.gob" ]; then
+    GOB_KEY=$(grep -a -o '[0-9a-f]\{32\}' "$WORK_DIR/gob/nodepass.gob" | head -n1)
+    [ -n "$GOB_KEY" ] && [ "$GOB_KEY" != "$KEY" ] && NEW_KEY="$GOB_KEY"
+  fi
+  if [ "${#NEW_KEY}" = 32 ] && [ "$NEW_KEY" != "$KEY" ]; then
+    KEY="$NEW_KEY"
     # 显示新的 KEY
     info " $(text 63) "
     # 显示 API 信息
     get_api_url output
     info " $(text 40) $NEW_KEY"
+    # 换 KEY 后客户端必须换 URI，一并输出
+    unset URI
+    get_uri output
     # 如果之前是停止状态，恢复停止状态
     [ "$NEED_STOP" = 1 ] && stop_np-master
     return 0
-  else
-    warning " $(text 64) "
-    # 如果之前是停止状态，恢复停止状态
-    [ "$NEED_STOP" = 1 ] && stop_np-master
-    return 1
   fi
+  warning " $(text 64) "
+  # 如果之前是停止状态，恢复停止状态
+  [ "$NEED_STOP" = 1 ] && stop_np-master
+  return 1
 }
 # 菜单设置函数 - 根据当前状态设置菜单选项和对应的动作
 menu_setting() {
@@ -2959,17 +2741,17 @@ menu() {
   if grep -qE "^[0-9]+$" <<< "$MENU_CHOICE" && [ "$MENU_CHOICE" -ge 0 ] && [ "$MENU_CHOICE" -lt ${#OPTION[@]} ]; then
     ACTION[$MENU_CHOICE]
   else
-    warning " $(text 17) [0-$((${#OPTION[@]}-1))] " && sleep 1 && menu
+    warning " $(text 17) [0-$((${#OPTION[@]}-1))] " && sleep 1
+    # 限制重绘层数，避免连续误输入把函数栈打满
+    [ "${1:-0}" -lt 20 ] && menu $(( ${1:-0} + 1 )) || return 1
   fi
 }
 # 主程序入口
 main() {
   # 解析命令行参数
   parse_args "$@"
-  # 获取脚本参数
-  OPTION="${1,,}"
   # 检查是否为帮助（帮助不需要检查安装状态）
-  [ "${1,,}" = "-h" ] && help && exit 0
+  [ "$ARG_CMD" = "-h" ] && help && exit 0
   # 检查 root 权限
   check_root
   # 检查系统（内部会调用 check_system_info）
@@ -2984,7 +2766,7 @@ main() {
   # 选择语言
   [ "$INSTALL_STATUS" != 2 ] && select_language
   # 根据参数执行相应操作
-  case "$1" in
+  case "$ARG_CMD" in
     -i)
       # 安装操作
       if [ "$INSTALL_STATUS" != 2 ]; then
@@ -3054,7 +2836,12 @@ main() {
       fi
       ;;
     *)
-      # 默认菜单
+      # 无参数才进交互菜单；未知参数直接报错，避免 `np -x` 静默掉进菜单
+      if [ -n "$ARG_CMD" ]; then
+        warning " $(text 17) ($ARG_CMD)"
+        help
+        exit 1
+      fi
       grep -q '^$' <<< "$L" && select_language
       menu_setting $INSTALL_STATUS
       menu
