@@ -26,9 +26,10 @@
 ## 📦 一键安装
 
 ```bash
-bash <(wget -qO- https://raw.githubusercontent.com/lima-droid/NP-Master/main/scripts/np.sh) -i
+bash <(curl -fsSL https://raw.githubusercontent.com/lima-droid/NP-Master/main/scripts/np.sh) -i
 ```
 
+> 仅装了 wget 的机器：先落盘再执行，`wget -qO /tmp/np.sh https://raw.githubusercontent.com/lima-droid/NP-Master/main/scripts/np.sh && bash /tmp/np.sh -i`。
 > 支持 Linux / Docker 环境，包含经典版、稳定版、最新版三版本。
 
 ---
